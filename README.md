@@ -1,5 +1,5 @@
 # libflac
-This filter decodes flac audio files using libflac.
+This filter decodes flac audio files using libflac, or the packets of a container (MP4, Matroska), up to 8 channels, in 16 bits.
 
 ## Requirements
 
