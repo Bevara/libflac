@@ -135,6 +135,15 @@ static GF_Err rfflac_process(GF_Filter *filter)
 		gf_filter_pid_copy_properties(ctx->opid, ctx->ipid);
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_STREAM_TYPE, &PROP_UINT(GF_STREAM_AUDIO));
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CODECID, &PROP_UINT(ctx->codec_id));
+		/* the first block, STREAMINFO, as a container gives it: the decoder then
+		 * knows the rate, the channels and the bits before it has a packet */
+		if ((size >= 42) && !(data[4] & 0x7F) && !data[5] && !data[6] && (data[7] == 34))
+		{
+			u8 info[38];
+			memcpy(info, data + 4, 38);
+			info[0] = 0x80;
+			gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_DECODER_CONFIG, &PROP_DATA(info, 38));
+		}
 
 		if (!gf_filter_pid_get_property(ctx->ipid, GF_PROP_PID_TIMESCALE))
 		{

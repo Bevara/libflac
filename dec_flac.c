@@ -33,8 +33,10 @@ typedef struct
 	u32 sample_rate, num_channels, bits_per_sample;
 	u64 total_samples;
 
-	u16 *out_buf;
+	/* samples of 2, 3 or 4 bytes: 16 bits, or what the file has when it is more */
+	u8 *out_buf;
 	u32 out_alloc, out_pos;
+	u32 sample_size;
 	Bool has_error;
 
 	FlacMemHandle mem;
@@ -43,17 +45,33 @@ typedef struct
 	u8 *head;
 	u32 head_size;
 	/* what the output was last declared with */
-	u32 out_rate, out_channels;
+	u32 out_rate, out_channels, out_size;
 } GF_FLACDecCtx;
+
+/* the most a packet may decode to, in bytes */
+#define FLACDEC_MAX_OUT 0x7FFFFFFF
+
+static u32 flacdec_sample_size(u32 bits)
+{
+	return (bits > 24) ? 4 : (bits > 16) ? 3 : 2;
+}
+
+static u32 flacdec_format(u32 sample_size)
+{
+	return (sample_size == 4) ? GF_AUDIO_FMT_S32 : (sample_size == 3) ? GF_AUDIO_FMT_S24 : GF_AUDIO_FMT_S16;
+}
 
 static FLAC__StreamDecoderWriteStatus flacdec_write_cb(const FLAC__StreamDecoder *decoder, const FLAC__Frame *frame, const FLAC__int32 *const buffer[], void *client_data)
 {
 	GF_FLACDecCtx *ctx = (GF_FLACDecCtx *)client_data;
 	u32 i, ch, nb_ch = frame->header.channels;
 	u32 blocksize = frame->header.blocksize;
+	/* each sample is put at the top of 32 bits, whose first bytes are kept */
 	u32 bits = frame->header.bits_per_sample;
-	u32 shift = (bits > 16) ? (bits - 16) : 0;
-	u32 scale = (bits < 16) ? (1 << (16 - bits)) : 1;
+	u32 up = (bits && (bits < 32)) ? 32 - bits : 0;
+	u32 width = ctx->sample_size;
+	u64 need = (u64)blocksize * nb_ch * width;
+	u8 *out;
 	(void)decoder;
 
 	/* the output has the channels of the headers */
@@ -62,10 +80,10 @@ static FLAC__StreamDecoderWriteStatus flacdec_write_cb(const FLAC__StreamDecoder
 		ctx->has_error = GF_TRUE;
 		return FLAC__STREAM_DECODER_WRITE_STATUS_ABORT;
 	}
-	if ((u64)ctx->out_pos + blocksize * nb_ch > ctx->out_alloc)
+	if (ctx->out_pos + need > ctx->out_alloc)
 	{
-		u64 want = (u64)ctx->out_alloc * 2 + blocksize * nb_ch;
-		u16 *more = (want < 0x40000000) ? (u16 *)gf_realloc(ctx->out_buf, sizeof(u16) * (u32)want) : NULL;
+		u64 want = (u64)ctx->out_alloc * 2 + need;
+		u8 *more = (want < FLACDEC_MAX_OUT) ? (u8 *)gf_realloc(ctx->out_buf, (u32)want) : NULL;
 		if (!more)
 		{
 			ctx->has_error = GF_TRUE;
@@ -75,15 +93,21 @@ static FLAC__StreamDecoderWriteStatus flacdec_write_cb(const FLAC__StreamDecoder
 		ctx->out_alloc = (u32)want;
 	}
 
+	out = ctx->out_buf + ctx->out_pos;
 	for (i = 0; i < blocksize; i++)
 	{
 		for (ch = 0; ch < nb_ch; ch++)
 		{
-			s32 s = buffer[ch][i];
-			s16 v = (s16)(shift ? (s >> shift) : (s32)(s * (s32)scale));
-			ctx->out_buf[ctx->out_pos++] = (u16)v;
+			u32 v = (u32)buffer[ch][i] << up;
+			if (width == 4)
+				*out++ = (u8)v;
+			if (width >= 3)
+				*out++ = (u8)(v >> 8);
+			*out++ = (u8)(v >> 16);
+			*out++ = (u8)(v >> 24);
 		}
 	}
+	ctx->out_pos += (u32)need;
 	return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
 }
 
@@ -225,6 +249,7 @@ static u64 flacdec_layout(u32 nb_ch)
 static GF_Err flacdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is_remove)
 {
 	const GF_PropertyValue *prop;
+	u32 size = 2, rate = 0, channels = 0;
 	GF_FLACDecCtx *ctx = (GF_FLACDecCtx *)gf_filter_get_udta(filter);
 
 	if (is_remove)
@@ -251,6 +276,11 @@ static GF_Err flacdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 		GF_Err e = flacdec_set_head(ctx, prop->value.data.ptr, prop->value.data.size);
 		if (e)
 			return e;
+		/* what comes out has to be told before the graph is built: an encoder that
+		 * takes 16 bits only then gets a converter in front of it */
+		size = flacdec_sample_size((((ctx->head[20] & 1) << 4) | (ctx->head[21] >> 4)) + 1);
+		rate = (ctx->head[18] << 12) | (ctx->head[19] << 4) | (ctx->head[20] >> 4);
+		channels = ((ctx->head[20] >> 1) & 7) + 1;
 	}
 
 	if (!ctx->opid)
@@ -261,9 +291,15 @@ static GF_Err flacdec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool i
 	// copy properties at init or reconfig
 	gf_filter_pid_copy_properties(ctx->opid, ctx->ipid);
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CODECID, &PROP_UINT(GF_CODECID_RAW));
-	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_AUDIO_FORMAT, &PROP_UINT(GF_AUDIO_FMT_S16));
+	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_AUDIO_FORMAT, &PROP_UINT(flacdec_format(size)));
 	gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_DECODER_CONFIG, NULL);
-	ctx->out_rate = ctx->out_channels = 0;
+	if (rate)
+	{
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_SAMPLE_RATE, &PROP_UINT(rate));
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_NUM_CHANNELS, &PROP_UINT(channels));
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CHANNEL_LAYOUT, &PROP_LONGUINT(flacdec_layout(channels)));
+	}
+	ctx->out_rate = ctx->out_channels = ctx->out_size = 0;
 
 	return GF_OK;
 }
@@ -274,7 +310,7 @@ static GF_Err flacdec_process(GF_Filter *filter)
 	u8 *data, *output;
 	u8 *joined = NULL;
 	Bool framed;
-	u32 size, out_size;
+	u32 size, out_size, frame_size;
 	FLAC__StreamDecoder *decoder;
 	FLAC__StreamDecoderInitStatus init_status;
 	GF_FLACDecCtx *ctx = (GF_FLACDecCtx *)gf_filter_get_udta(filter);
@@ -363,11 +399,13 @@ static GF_Err flacdec_process(GF_Filter *filter)
 
 	/* the length is that of the whole stream, or unknown, or wrong in a damaged
 	 * file: the buffer starts small and grows */
-	ctx->out_alloc = 16384 * ctx->num_channels;
-	if (!joined && (ctx->total_samples / 64 < size) && (ctx->total_samples * ctx->num_channels < 0x40000000))
-		ctx->out_alloc = (u32)(ctx->total_samples * ctx->num_channels) + 1;
+	ctx->sample_size = flacdec_sample_size(ctx->bits_per_sample);
+	frame_size = ctx->num_channels * ctx->sample_size;
+	ctx->out_alloc = 16384 * frame_size;
+	if (!joined && (ctx->total_samples / 64 < size) && (ctx->total_samples * frame_size < FLACDEC_MAX_OUT))
+		ctx->out_alloc = (u32)(ctx->total_samples * frame_size) + 1;
 	ctx->out_pos = 0;
-	ctx->out_buf = (u16 *)gf_malloc(sizeof(u16) * ctx->out_alloc);
+	ctx->out_buf = (u8 *)gf_malloc(ctx->out_alloc);
 	if (!ctx->out_buf)
 	{
 		FLAC__stream_decoder_finish(decoder);
@@ -393,16 +431,19 @@ static GF_Err flacdec_process(GF_Filter *filter)
 		return framed ? GF_OK : GF_NON_COMPLIANT_BITSTREAM;
 	}
 
-	if ((ctx->out_rate != ctx->sample_rate) || (ctx->out_channels != ctx->num_channels))
+	if ((ctx->out_rate != ctx->sample_rate) || (ctx->out_channels != ctx->num_channels)
+		|| (ctx->out_size != ctx->sample_size))
 	{
 		ctx->out_rate = ctx->sample_rate;
 		ctx->out_channels = ctx->num_channels;
+		ctx->out_size = ctx->sample_size;
+		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_AUDIO_FORMAT, &PROP_UINT(flacdec_format(ctx->sample_size)));
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_SAMPLE_RATE, &PROP_UINT(ctx->sample_rate));
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_NUM_CHANNELS, &PROP_UINT(ctx->num_channels));
 		gf_filter_pid_set_property(ctx->opid, GF_PROP_PID_CHANNEL_LAYOUT, &PROP_LONGUINT(flacdec_layout(ctx->num_channels)));
 	}
 
-	out_size = ctx->out_pos * sizeof(u16);
+	out_size = ctx->out_pos;
 	dst_pck = gf_filter_pck_new_alloc(ctx->opid, out_size, &output);
 	if (!dst_pck)
 	{
